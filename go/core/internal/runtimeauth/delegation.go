@@ -7,7 +7,9 @@ package runtimeauth
 // knowledge/decisions/agent-to-agent-on-kagent-1-0-templateref-vs-declared-agentref.md.
 //
 // Stock alpha17 lets an actor reach only its OWN Agent through the controller (Authorizer.Check), and Substrate
-// stamps the actor's JWT on every request to the controller origin, so one Agent can never call another. This
+// swaps the actor's JWT into the authorization header of requests to the controller origin, so one Agent can never
+// call another. (SURF note: Substrate replaces an EXISTING header only; the compiled peer remote agents therefore
+// carry a placeholder, adkconfig/dedicated.go. Without one the call arrives as the forwarded user.) This
 // file adds exactly one exception: an actor calling the A2A gateway for a DIFFERENT Agent that is
 //   1. in the actor's own namespace, and
 //   2. declared by the caller — annotation AgentRefsAnnotation on the caller's Agent or on its referenced

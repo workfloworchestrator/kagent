@@ -1,6 +1,7 @@
 package adkconfig
 
 import (
+	"maps"
 	"strings"
 	"time"
 
@@ -13,6 +14,12 @@ import (
 // remoteAgentTimeout bounds one call to a peer Agent. A peer runs a full agent
 // loop, so the bound is generous; it matches the kagent 0.10 default.
 const remoteAgentTimeout = 30 * time.Minute
+
+// actorJWTPlaceholder (SURF patch) is the authorization header a peer call carries so Substrate's egress can swap
+// in the calling actor's JWT: Substrate replaces an existing header only, as for the runtime's own gRPC clients
+// (adk/pkg/taskstore). Without it the call reaches the gateway with just the forwarded x-user-id, as that user,
+// and peer delegation (runtimeauth.PeerDelegator) never applies.
+var actorJWTPlaceholder = map[string]string{"Authorization": "Bearer placeholder"}
 
 // DedicatedRemoteAgents turns subAgent.agentRef bindings into ADK remote A2A
 // agents that call the peer through the controller's A2A gateway.
@@ -32,6 +39,7 @@ func DedicatedRemoteAgents(controlPlaneURL, namespace string, bindings []transla
 			Description: binding.Description,
 			Url:         base + "/agents/" + namespace + "/" + binding.AgentRef.Name + "/.well-known/agent-card.json",
 			Timeout:     durationpb.New(remoteAgentTimeout),
+			Headers:     maps.Clone(actorJWTPlaceholder),
 		})
 	}
 	return agents

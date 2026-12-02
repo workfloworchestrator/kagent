@@ -24,6 +24,9 @@ func TestDedicatedRemoteAgents(t *testing.T) {
 	require.Equal(t, controlPlane+"/agents/troubleshooting/telemetry-agent/.well-known/agent-card.json", agents[0].Url)
 	require.Equal(t, 30*time.Minute, agents[0].Timeout.AsDuration())
 	require.False(t, agents[0].IsolateSessions)
+	// Substrate swaps the calling actor's JWT into an existing authorization header only; without this placeholder
+	// the peer call reaches the gateway as the forwarded user, never as a delegated actor call.
+	require.Equal(t, map[string]string{"Authorization": "Bearer placeholder"}, agents[0].Headers)
 }
 
 func TestDedicatedRemoteAgentsToleratesTrailingSlash(t *testing.T) {
