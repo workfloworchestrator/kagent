@@ -63,6 +63,18 @@ func callerAgent(annotations map[string]string, template string) *v1alpha3.Agent
 	return agent
 }
 
+// viaCaller is the delegated identity of owner "owner" calling through Agent team-a/agent (SURF patch).
+const viaCaller = "owner#via:team-a/agent"
+
+// peerAgent is the target team-a/peer; callers is its kagent.surf.net/allowed-callers opt-in ("" = none).
+func peerAgent(callers string) *v1alpha3.Agent {
+	annotations := map[string]string{}
+	if callers != "" {
+		annotations[runtimeauth.AllowedCallersAnnotation] = callers
+	}
+	return &v1alpha3.Agent{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "peer", Annotations: annotations}}
+}
+
 func template(name string, annotations map[string]string) *v1alpha3.AgentTemplate {
 	return &v1alpha3.AgentTemplate{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: name, Annotations: annotations}}
 }
@@ -76,18 +88,48 @@ func delegate(t *testing.T, f delegationFixture, reader client.Reader, target ty
 	return session.Principal()
 }
 
-func TestDeclaredPeerIsDelegatedToTheSessionOwner(t *testing.T) {
+// SURF patch: a delegated call runs as its own identity (owner via the calling Agent), never as the owner, so it
+// cannot see or act on the owner's own conversations with the peer.
+func TestDeclaredOptedInPeerIsDelegatedAsTheOwnerViaTheCaller(t *testing.T) {
 	f := newDelegationFixture(t)
 	for name, reader := range map[string]client.Reader{
-		"on the AgentTemplate": kube(t, callerAgent(nil, "coordinator"), template("coordinator", map[string]string{runtimeauth.AgentRefsAnnotation: "other, peer"})),
-		"on the Agent":         kube(t, callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, "")),
+		"on the AgentTemplate": kube(t, peerAgent("agent"), callerAgent(nil, "coordinator"), template("coordinator", map[string]string{runtimeauth.AgentRefsAnnotation: "other, peer"})),
+		"on the Agent":         kube(t, peerAgent("agent"), callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, "")),
 	} {
 		t.Run(name, func(t *testing.T) {
 			principal := delegate(t, f, reader, types.NamespacedName{Namespace: "team-a", Name: "peer"})
 			require.Nil(t, principal.RuntimeBinding, "a delegated call is not an actor any more")
-			require.Equal(t, "owner", principal.ID)
+			require.Equal(t, viaCaller, principal.ID)
+			require.Equal(t, "owner", principal.Claims[runtimeauth.DelegatedOwnerClaim])
+			require.Equal(t, "team-a/peer", principal.Claims[auth.DelegatedTargetClaim])
 			require.Equal(t, "team-a/agent", principal.Claims["kagent.planeo.dev/delegated-from-agent"])
 			require.Equal(t, f.session, principal.Claims[runtimeauth.DelegatedFromSessionClaim])
+		})
+	}
+}
+
+// SURF patch: the peer opts in to its callers; a declaration by the caller alone is not enough.
+func TestPeerMustOptInToTheCaller(t *testing.T) {
+	f := newDelegationFixture(t)
+	declaring := callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, "")
+	for name, test := range map[string]struct {
+		reader        client.Reader
+		wantDelegated bool
+	}{
+		"peer lists the caller among others": {kube(t, declaring, peerAgent("planner, agent")), true},
+		"peer without allowed-callers":       {kube(t, declaring, peerAgent("")), false},
+		"peer lists another caller":          {kube(t, declaring, peerAgent("planner")), false},
+		"peer lists a prefix of the caller":  {kube(t, declaring, peerAgent("agen")), false},
+		"peer does not exist":                {kube(t, declaring), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			principal := delegate(t, f, test.reader, types.NamespacedName{Namespace: "team-a", Name: "peer"})
+			if test.wantDelegated {
+				require.Nil(t, principal.RuntimeBinding)
+				require.Equal(t, viaCaller, principal.ID)
+				return
+			}
+			require.NotNil(t, principal.RuntimeBinding, "stays an actor, so upstream's actor policy denies it")
 		})
 	}
 }
@@ -116,17 +158,17 @@ func TestAgentRefBindingIsADeclaration(t *testing.T) {
 		reader        client.Reader
 		wantDelegated bool
 	}{
-		"inline agentRef":                  {kube(t, inline(agentRefTool("peer"))), true},
-		"referenced-template agentRef":     {kube(t, callerAgent(nil, "coordinator"), referenced(agentRefTool("peer"))), true},
-		"agentRef to another name":         {kube(t, inline(agentRefTool("peer-2"))), false},
-		"shared templateRef is no peer":    {kube(t, inline(v1alpha3.ToolBinding{SubAgent: &v1alpha3.SubAgentToolBinding{Name: "peer", Description: "d", TemplateRef: &corev1.LocalObjectReference{Name: "peer"}}})), false},
-		"planeo annotation still declares": {kube(t, callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, "")), true},
+		"inline agentRef":                  {kube(t, peerAgent("agent"), inline(agentRefTool("peer"))), true},
+		"referenced-template agentRef":     {kube(t, peerAgent("agent"), callerAgent(nil, "coordinator"), referenced(agentRefTool("peer"))), true},
+		"agentRef to another name":         {kube(t, peerAgent("agent"), inline(agentRefTool("peer-2"))), false},
+		"shared templateRef is no peer":    {kube(t, peerAgent("agent"), inline(v1alpha3.ToolBinding{SubAgent: &v1alpha3.SubAgentToolBinding{Name: "peer", Description: "d", TemplateRef: &corev1.LocalObjectReference{Name: "peer"}}})), false},
+		"planeo annotation still declares": {kube(t, peerAgent("agent"), callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, "")), true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			principal := delegate(t, f, test.reader, peer)
 			if test.wantDelegated {
 				require.Nil(t, principal.RuntimeBinding, "a delegated call is not an actor any more")
-				require.Equal(t, "owner", principal.ID)
+				require.Equal(t, viaCaller, principal.ID)
 				return
 			}
 			require.NotNil(t, principal.RuntimeBinding, "stays an actor, so upstream's actor policy decides")
@@ -169,9 +211,9 @@ func TestUsersAreNeverDelegated(t *testing.T) {
 	require.Equal(t, session, got)
 }
 
-func TestDelegatedUpstreamSendsOwnerWithoutBearer(t *testing.T) {
+func TestDelegatedUpstreamSendsTheDelegatedIdentityWithoutBearer(t *testing.T) {
 	f := newDelegationFixture(t)
-	reader := kube(t, callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, ""))
+	reader := kube(t, peerAgent("agent"), callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, ""))
 	ctx, err := runtimeauth.NewPeerDelegator(reader, newBindingFor(f)).DelegatePeer(auth.AuthSessionTo(context.Background(), f.actor), types.NamespacedName{Namespace: "team-a", Name: "peer"})
 	require.NoError(t, err)
 	delegated, _ := auth.AuthSessionFrom(ctx)
@@ -179,7 +221,7 @@ func TestDelegatedUpstreamSendsOwnerWithoutBearer(t *testing.T) {
 	request.Header.Set("Authorization", "Bearer actor-or-user-token")
 	require.NoError(t, f.provider.UpstreamAuth(request, delegated, "peer-session"))
 	require.Empty(t, request.Header.Get("Authorization"), "no bearer ever reaches the peer runtime")
-	require.Equal(t, "owner", request.Header.Get("X-User-Id"))
+	require.Equal(t, viaCaller, request.Header.Get("X-User-Id"), "the peer runtime's session user is the delegated identity")
 }
 
 type denyActors struct{ auth.NoopAuthorizer }
@@ -191,7 +233,7 @@ func TestAuthorizerUsesUserPolicyForDelegatedAndActorPolicyOtherwise(t *testing.
 	peer := auth.Resource{Type: "Agent", Namespace: "team-a", Name: "peer"}
 	ctx := auth.AuthSessionTo(context.Background(), f.actor)
 	require.Error(t, authorizer.Check(ctx, f.actor.Principal(), auth.VerbGet, peer), "an actor alone still cannot read another Agent")
-	reader := kube(t, callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, ""))
+	reader := kube(t, peerAgent("agent"), callerAgent(map[string]string{runtimeauth.AgentRefsAnnotation: "peer"}, ""))
 	delegatedCtx, err := runtimeauth.NewPeerDelegator(reader, newBindingFor(f)).DelegatePeer(ctx, types.NamespacedName{Namespace: "team-a", Name: "peer"})
 	require.NoError(t, err)
 	delegated, _ := auth.AuthSessionFrom(delegatedCtx)

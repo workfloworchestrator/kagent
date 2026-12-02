@@ -5,9 +5,11 @@ package a2agateway
 
 import (
 	"context"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	a2atype "github.com/a2aproject/a2a-go/v2/a2a"
@@ -88,4 +90,103 @@ func TestHTTPHandlerWithoutDelegatorKeepsUpstreamBehaviour(t *testing.T) {
 	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/agents/team-a/peer/.well-known/agent-card.json", nil))
 	require.Equal(t, http.StatusOK, response.Code)
 	require.Equal(t, "", gateway.seen.ID)
+}
+
+// SURF patch: a delegated principal (auth.DelegatedTargetClaim) may only send messages to the peer; listing,
+// reading, cancelling and push configs are refused before the gateway runs, so a prompt-injected caller cannot
+// reach other conversations of the owner on that peer.
+type sendOnlyGateway struct {
+	a2asrv.RequestHandler
+	calls []string
+}
+
+func (g *sendOnlyGateway) SendMessage(context.Context, *a2atype.SendMessageRequest) (a2atype.SendMessageResult, error) {
+	g.calls = append(g.calls, "SendMessage")
+	return a2atype.NewMessage(a2atype.MessageRoleAgent, a2atype.NewTextPart("ok")), nil
+}
+
+func (g *sendOnlyGateway) SendStreamingMessage(context.Context, *a2atype.SendMessageRequest) iter.Seq2[a2atype.Event, error] {
+	g.calls = append(g.calls, "SendStreamingMessage")
+	return func(yield func(a2atype.Event, error) bool) {
+		yield(a2atype.NewMessage(a2atype.MessageRoleAgent, a2atype.NewTextPart("ok")), nil)
+	}
+}
+
+func (g *sendOnlyGateway) ListTasks(context.Context, *a2atype.ListTasksRequest) (*a2atype.ListTasksResponse, error) {
+	g.calls = append(g.calls, "ListTasks")
+	return &a2atype.ListTasksResponse{}, nil
+}
+
+func (g *sendOnlyGateway) GetTask(context.Context, *a2atype.GetTaskRequest) (*a2atype.Task, error) {
+	g.calls = append(g.calls, "GetTask")
+	return &a2atype.Task{}, nil
+}
+
+func (g *sendOnlyGateway) CancelTask(context.Context, *a2atype.CancelTaskRequest) (*a2atype.Task, error) {
+	g.calls = append(g.calls, "CancelTask")
+	return &a2atype.Task{}, nil
+}
+
+type claimingDelegator struct{ claims map[string]any }
+
+type claimedPrincipal struct{ claims map[string]any }
+
+func (p claimedPrincipal) Principal() auth.Principal {
+	return auth.Principal{ID: "owner#via:team-a/agent", Claims: p.claims}
+}
+
+func (d claimingDelegator) DelegatePeer(ctx context.Context, _ types.NamespacedName) (context.Context, error) {
+	return auth.AuthSessionTo(ctx, claimedPrincipal{claims: d.claims}), nil
+}
+
+func rpcCall(t *testing.T, handler http.Handler, method, params string) string {
+	t.Helper()
+	body := `{"jsonrpc":"2.0","id":"1","method":"` + method + `","params":` + params + `}`
+	request := httptest.NewRequest(http.MethodPost, "/agents/team-a/peer", strings.NewReader(body))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("A2A-Version", "1.0")
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	return response.Body.String()
+}
+
+func TestDelegatedCallsMayOnlySendMessages(t *testing.T) {
+	message := `{"message":{"messageId":"m-1","role":"ROLE_USER","parts":[{"text":"hi"}]}}`
+	pushConfig := `{"taskId":"task-of-the-owner","id":"cfg-1"}`
+	for _, test := range []struct {
+		name, method, params, target string
+		allowed                      bool
+	}{
+		{"send a message", "SendMessage", message, "team-a/peer", true},
+		{"stream a message", "SendStreamingMessage", message, "team-a/peer", true},
+		{"list the owner's tasks", "ListTasks", `{}`, "team-a/peer", false},
+		{"read a task", "GetTask", `{"id":"task-of-the-owner"}`, "team-a/peer", false},
+		{"cancel a task", "CancelTask", `{"id":"task-of-the-owner"}`, "team-a/peer", false},
+		{"subscribe to a task", "SubscribeToTask", `{"id":"task-of-the-owner"}`, "team-a/peer", false},
+		{"read a push config", "GetTaskPushNotificationConfig", pushConfig, "team-a/peer", false},
+		{"create a push config", "CreateTaskPushNotificationConfig", pushConfig, "team-a/peer", false},
+		{"list push configs", "ListTaskPushNotificationConfigs", `{"taskId":"task-of-the-owner"}`, "team-a/peer", false},
+		{"delete a push config", "DeleteTaskPushNotificationConfig", pushConfig, "team-a/peer", false},
+		{"send to another Agent than delegated", "SendMessage", message, "team-a/other", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			gateway := &sendOnlyGateway{}
+			delegated := claimingDelegator{claims: map[string]any{auth.DelegatedTargetClaim: test.target}}
+			body := rpcCall(t, NewHTTPHandler(gateway, insecureForTest{}, nil, delegated), test.method, test.params)
+			if test.allowed {
+				require.Equal(t, []string{test.method}, gateway.calls, body)
+				require.NotContains(t, body, `"error"`)
+				return
+			}
+			require.Empty(t, gateway.calls, "refused before the gateway runs")
+			require.Contains(t, body, `"error"`)
+		})
+	}
+}
+
+func TestUndelegatedCallsKeepEveryMethod(t *testing.T) {
+	gateway := &sendOnlyGateway{}
+	plain := claimingDelegator{claims: nil}
+	rpcCall(t, NewHTTPHandler(gateway, insecureForTest{}, nil, plain), "ListTasks", `{}`)
+	require.Equal(t, []string{"ListTasks"}, gateway.calls, "only delegated principals are restricted")
 }

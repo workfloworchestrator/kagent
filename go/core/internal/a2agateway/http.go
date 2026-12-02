@@ -122,7 +122,32 @@ func (h *httpAgentRoute) Before(ctx context.Context, callCtx *a2asrv.CallContext
 	if tenant := callCtx.Tenant(); tenant != "" && tenant != h.agent {
 		return ctx, nil, a2atype.NewError(a2atype.ErrInvalidRequest, "tenant does not match the Agent URL")
 	}
+	if err := delegatedMayCall(ctx, h.agent, callCtx.Method()); err != nil {
+		return ctx, nil, err
+	}
 	return a2atype.AttachTenant(ctx, h.agent), nil, nil
+}
+
+// delegatedMethods are the A2A methods a delegated peer call may use (SURF patch): start or continue a
+// conversation. Reading, listing, subscribing to or cancelling tasks, and push configs, would reach the other
+// conversations of the same delegated identity (the owner via this caller) beyond the one it is continuing.
+var delegatedMethods = map[string]bool{"SendMessage": true, "SendStreamingMessage": true, "GetExtendedAgentCard": true}
+
+// delegatedMayCall refuses a delegated principal (auth.DelegatedTargetClaim) anything but sending messages to
+// the Agent it was delegated to. Other principals are not affected.
+func delegatedMayCall(ctx context.Context, agent, method string) error {
+	session, ok := auth.AuthSessionFrom(ctx)
+	if !ok {
+		return nil
+	}
+	target, delegated := session.Principal().Claims[auth.DelegatedTargetClaim]
+	if !delegated {
+		return nil
+	}
+	if target != agent || !delegatedMethods[method] {
+		return a2atype.NewError(a2atype.ErrUnauthorized, "a delegated peer call may only send messages to its target Agent")
+	}
+	return nil
 }
 
 // agentFromPath extracts <namespace>/<name> from /agents/<namespace>/<name>[/...].

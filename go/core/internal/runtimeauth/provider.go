@@ -53,7 +53,8 @@ func (p *Provider) Authenticate(ctx context.Context, headers http.Header, query 
 func (p *Provider) UpstreamAuth(request *http.Request, session auth.Session, destinationSessionID string) error {
 	if delegated, ok := session.(delegatedSession); ok {
 		request.Header.Del("Authorization")
-		request.Header.Set("X-User-Id", delegated.owner)
+		// SURF patch: the peer runtime's session user is the delegated identity, never the owner.
+		request.Header.Set("X-User-Id", delegated.Principal().ID)
 		return nil
 	}
 	if session != nil && session.Principal().RuntimeBinding != nil {
